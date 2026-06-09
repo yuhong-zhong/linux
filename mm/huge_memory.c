@@ -17,6 +17,7 @@
 #include <linux/swap.h>
 #include <linux/shrinker.h>
 #include <linux/mm_inline.h>
+#include <linux/delayacct.h>
 #include <linux/swapops.h>
 #include <linux/backing-dev.h>
 #include <linux/dax.h>
@@ -1593,6 +1594,140 @@ unlock_fallback:
 fallback:
 	__split_huge_pmd(vma, vmf->pmd, vmf->address, false, NULL);
 	return VM_FAULT_FALLBACK;
+}
+
+static inline void zap_deposited_table(struct mm_struct *mm, pmd_t *pmd);
+
+/*
+ * COW a read-only, PMD-mapped file THP in a private mapping: allocate a
+ * PMD-order anonymous folio, copy the 2MB source and install a writable
+ * anonymous PMD, keeping 2MB granularity instead of splitting to PTEs.
+ * Returns VM_FAULT_FALLBACK to let the caller split and retry per-PTE.
+ */
+vm_fault_t do_huge_pmd_file_wp_cow(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	unsigned long haddr = vmf->address & HPAGE_PMD_MASK;
+	pmd_t orig_pmd = vmf->orig_pmd;
+	struct mmu_notifier_range range;
+	struct folio *src_folio, *new_folio;
+	struct page *src_page;
+	pgtable_t pgtable;
+	gfp_t gfp;
+	pmd_t entry;
+	vm_fault_t ret;
+
+	VM_WARN_ON_ONCE(vma->vm_flags & (VM_SHARED | VM_MAYSHARE));
+
+	/*
+	 * vm_normal_page_pmd() rejects DAX/special/zero PMDs that have no folio
+	 * to copy; uffd-wp has to be reported per-PTE.  Leave both to the split.
+	 */
+	if (!vm_normal_page_pmd(vma, haddr, orig_pmd) ||
+	    userfaultfd_huge_pmd_wp(vma, orig_pmd))
+		return VM_FAULT_FALLBACK;
+
+	ret = vmf_anon_prepare(vmf);
+	if (ret)
+		return ret;
+
+	delayacct_wpcopy_start();
+
+	gfp = vma_thp_gfp_mask(vma);
+	new_folio = vma_alloc_folio(gfp, HPAGE_PMD_ORDER, vma, haddr, true);
+	if (unlikely(!new_folio)) {
+		count_vm_event(THP_FAULT_FALLBACK);
+		ret = VM_FAULT_FALLBACK;
+		goto out;
+	}
+	if (unlikely(mem_cgroup_charge(new_folio, vma->vm_mm, gfp))) {
+		folio_put(new_folio);
+		count_vm_event(THP_FAULT_FALLBACK);
+		count_vm_event(THP_FAULT_FALLBACK_CHARGE);
+		ret = VM_FAULT_FALLBACK;
+		goto out;
+	}
+	folio_throttle_swaprate(new_folio, gfp);
+
+	pgtable = pte_alloc_one(vma->vm_mm);
+	if (unlikely(!pgtable)) {
+		ret = VM_FAULT_OOM;
+		goto out_put_new;
+	}
+
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma->vm_mm,
+				haddr, haddr + HPAGE_PMD_SIZE);
+	mmu_notifier_invalidate_range_start(&range);
+
+	/*
+	 * Pin the source under the PMD lock, then drop it: the 2MB copy may
+	 * reschedule and must not run under the spinlock.
+	 */
+	vmf->ptl = pmd_lock(vma->vm_mm, vmf->pmd);
+	if (unlikely(!pmd_same(*vmf->pmd, orig_pmd))) {
+		spin_unlock(vmf->ptl);
+		ret = 0;
+		goto out_free_pgtable;
+	}
+	src_page = pmd_page(orig_pmd);
+	src_folio = page_folio(src_page);
+	folio_get(src_folio);
+	spin_unlock(vmf->ptl);
+
+	if (copy_user_large_folio(new_folio, src_folio, vmf->address, vma)) {
+		/* Source hwpoisoned mid-copy. */
+		folio_put(src_folio);
+		ret = VM_FAULT_HWPOISON;
+		goto out_free_pgtable;
+	}
+	__folio_mark_uptodate(new_folio);
+
+	/* Recheck the PMD now that the lock was dropped for the copy. */
+	vmf->ptl = pmd_lock(vma->vm_mm, vmf->pmd);
+	if (unlikely(!pmd_same(*vmf->pmd, orig_pmd) ||
+		     check_stable_address_space(vma->vm_mm))) {
+		spin_unlock(vmf->ptl);
+		folio_put(src_folio);
+		ret = 0;
+		goto out_free_pgtable;
+	}
+
+	/* Drop the read-only file PMD; mirrors zap_huge_pmd(). */
+	flush_cache_range(vma, haddr, haddr + HPAGE_PMD_SIZE);
+	pmdp_huge_clear_flush(vma, haddr, vmf->pmd);
+	if (arch_needs_pgtable_deposit())
+		zap_deposited_table(vma->vm_mm, vmf->pmd);
+	folio_remove_rmap_pmd(src_folio, src_page, vma);
+	add_mm_counter(vma->vm_mm, mm_counter_file(src_page), -HPAGE_PMD_NR);
+	folio_put(src_folio);	/* mapping reference */
+	folio_put(src_folio);	/* phase-1 pin */
+
+	entry = mk_huge_pmd(&new_folio->page, vma->vm_page_prot);
+	entry = maybe_pmd_mkwrite(pmd_mkdirty(entry), vma);
+	folio_add_new_anon_rmap(new_folio, vma, haddr);
+	folio_add_lru_vma(new_folio, vma);
+	pgtable_trans_huge_deposit(vma->vm_mm, vmf->pmd, pgtable);
+	set_pmd_at(vma->vm_mm, haddr, vmf->pmd, entry);
+	update_mmu_cache_pmd(vma, vmf->address, vmf->pmd);
+	add_mm_counter(vma->vm_mm, MM_ANONPAGES, HPAGE_PMD_NR);
+	mm_inc_nr_ptes(vma->vm_mm);
+	spin_unlock(vmf->ptl);
+
+	count_vm_event(THP_FAULT_ALLOC);
+	count_memcg_event_mm(vma->vm_mm, THP_FAULT_ALLOC);
+
+	mmu_notifier_invalidate_range_end(&range);
+	delayacct_wpcopy_end();
+	return 0;
+
+out_free_pgtable:
+	mmu_notifier_invalidate_range_end(&range);
+	pte_free(vma->vm_mm, pgtable);
+out_put_new:
+	folio_put(new_folio);
+out:
+	delayacct_wpcopy_end();
+	return ret;
 }
 
 static inline bool can_change_pmd_writable(struct vm_area_struct *vma,

@@ -3081,7 +3081,7 @@ static inline vm_fault_t vmf_can_call_fault(const struct vm_fault *vmf)
 	return VM_FAULT_RETRY;
 }
 
-static vm_fault_t vmf_anon_prepare(struct vm_fault *vmf)
+vm_fault_t vmf_anon_prepare(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 
@@ -5065,6 +5065,11 @@ static inline vm_fault_t wp_huge_pmd(struct vm_fault *vmf)
 			if (!(ret & VM_FAULT_FALLBACK))
 				return ret;
 		}
+	} else if (likely(!unshare)) {
+		/* Private file mapping: COW the pmd at 2MB granularity. */
+		ret = do_huge_pmd_file_wp_cow(vmf);
+		if (!(ret & VM_FAULT_FALLBACK))
+			return ret;
 	}
 
 split:
