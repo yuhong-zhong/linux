@@ -783,7 +783,8 @@ static struct page *get_mergeable_page(struct ksm_rmap_item *rmap_item)
 		goto out;
 	if (is_zone_device_page(page))
 		goto out_putpage;
-	if (PageAnon(page)) {
+	/* PROTOTYPE: 2MB-only KSM merges PMD-order anon THPs. */
+	if (PageAnon(page) && folio_test_pmd_mappable(page_folio(page))) {
 		flush_anon_page(vma, page, addr);
 		flush_dcache_page(page);
 	} else {
@@ -1266,208 +1267,171 @@ error:
 }
 #endif /* CONFIG_SYSFS */
 
+/*
+ * PROTOTYPE (THP-only KSM): everything KSM scans/merges is a 2MB PMD-order
+ * THP, so checksum and compare span the whole HPAGE_PMD_SIZE.  Comparing only
+ * the head 4KB (as the base-page code did) would wrongly merge THPs that
+ * differ past the first page -> data corruption.
+ */
 static u32 calc_checksum(struct page *page)
 {
-	u32 checksum;
-	void *addr = kmap_local_page(page);
-	checksum = xxhash(addr, PAGE_SIZE, 0);
-	kunmap_local(addr);
+	u32 checksum = 0;
+	int i;
+
+	for (i = 0; i < HPAGE_PMD_NR; i++) {
+		void *addr = kmap_local_page(nth_page(page, i));
+
+		checksum = xxhash(addr, PAGE_SIZE, checksum);
+		kunmap_local(addr);
+	}
 	return checksum;
 }
 
-static int write_protect_page(struct vm_area_struct *vma, struct page *page,
-			      pte_t *orig_pte)
+/* Compare two PMD-order THPs by their head pages; 0 if identical. */
+static int memcmp_thps(struct page *p1, struct page *p2)
 {
-	struct mm_struct *mm = vma->vm_mm;
-	DEFINE_PAGE_VMA_WALK(pvmw, page, vma, 0, 0);
-	int swapped;
-	int err = -EFAULT;
-	struct mmu_notifier_range range;
-	bool anon_exclusive;
-	pte_t entry;
+	int i, ret;
 
-	pvmw.address = page_address_in_vma(page, vma);
-	if (pvmw.address == -EFAULT)
-		goto out;
-
-	BUG_ON(PageTransCompound(page));
-
-	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, pvmw.address,
-				pvmw.address + PAGE_SIZE);
-	mmu_notifier_invalidate_range_start(&range);
-
-	if (!page_vma_mapped_walk(&pvmw))
-		goto out_mn;
-	if (WARN_ONCE(!pvmw.pte, "Unexpected PMD mapping?"))
-		goto out_unlock;
-
-	anon_exclusive = PageAnonExclusive(page);
-	entry = ptep_get(pvmw.pte);
-	if (pte_write(entry) || pte_dirty(entry) ||
-	    anon_exclusive || mm_tlb_flush_pending(mm)) {
-		swapped = PageSwapCache(page);
-		flush_cache_page(vma, pvmw.address, page_to_pfn(page));
-		/*
-		 * Ok this is tricky, when get_user_pages_fast() run it doesn't
-		 * take any lock, therefore the check that we are going to make
-		 * with the pagecount against the mapcount is racy and
-		 * O_DIRECT can happen right after the check.
-		 * So we clear the pte and flush the tlb before the check
-		 * this assure us that no O_DIRECT can happen after the check
-		 * or in the middle of the check.
-		 *
-		 * No need to notify as we are downgrading page table to read
-		 * only not changing it to point to a new page.
-		 *
-		 * See Documentation/mm/mmu_notifier.rst
-		 */
-		entry = ptep_clear_flush(vma, pvmw.address, pvmw.pte);
-		/*
-		 * Check that no O_DIRECT or similar I/O is in progress on the
-		 * page
-		 */
-		if (page_mapcount(page) + 1 + swapped != page_count(page)) {
-			set_pte_at(mm, pvmw.address, pvmw.pte, entry);
-			goto out_unlock;
-		}
-
-		/* See folio_try_share_anon_rmap_pte(): clear PTE first. */
-		if (anon_exclusive &&
-		    folio_try_share_anon_rmap_pte(page_folio(page), page)) {
-			set_pte_at(mm, pvmw.address, pvmw.pte, entry);
-			goto out_unlock;
-		}
-
-		if (pte_dirty(entry))
-			set_page_dirty(page);
-		entry = pte_mkclean(entry);
-
-		if (pte_write(entry))
-			entry = pte_wrprotect(entry);
-
-		set_pte_at_notify(mm, pvmw.address, pvmw.pte, entry);
+	for (i = 0; i < HPAGE_PMD_NR; i++) {
+		ret = memcmp_pages(nth_page(p1, i), nth_page(p2, i));
+		if (ret)
+			return ret;
 	}
-	*orig_pte = entry;
-	err = 0;
-
-out_unlock:
-	page_vma_mapped_walk_done(&pvmw);
-out_mn:
-	mmu_notifier_invalidate_range_end(&range);
-out:
-	return err;
+	return 0;
 }
 
-/**
- * replace_page - replace page in vma by new ksm page
- * @vma:      vma that holds the pte pointing to page
- * @page:     the page we are replacing by kpage
- * @kpage:    the ksm page we replace page by
- * @orig_pte: the original value of the pte
+/*
+ * PROTOTYPE (2MB-only KSM): PMD analog of write_protect_page().  Write-protect
+ * the PMD-mapped 2MB THP @folio so its contents are stable for merging, and
+ * snapshot the resulting PMD in *orig_pmd.  Models write_protect_page() plus
+ * the pmd ops from do_huge_pmd_wp_copy()/set_pmd_migration_entry().
  *
- * Returns 0 on success, -EFAULT on failure.
+ * NOTE: the page_count vs mapcount race check is the THP analog and needs
+ * runtime validation.
  */
-static int replace_page(struct vm_area_struct *vma, struct page *page,
-			struct page *kpage, pte_t orig_pte)
+static int write_protect_pmd(struct vm_area_struct *vma, struct folio *folio,
+			     pmd_t *orig_pmd)
 {
-	struct folio *kfolio = page_folio(kpage);
 	struct mm_struct *mm = vma->vm_mm;
-	struct folio *folio;
-	pmd_t *pmd;
-	pmd_t pmde;
-	pte_t *ptep;
-	pte_t newpte;
-	spinlock_t *ptl;
-	unsigned long addr;
-	int err = -EFAULT;
+	unsigned long addr = page_address_in_vma(&folio->page, vma);
 	struct mmu_notifier_range range;
+	bool anon_exclusive;
+	spinlock_t *ptl;
+	pmd_t *pmd, entry;
+	int swapped, err = -EFAULT;
 
-	addr = page_address_in_vma(page, vma);
 	if (addr == -EFAULT)
-		goto out;
+		return -EFAULT;
+	addr &= HPAGE_PMD_MASK;
 
 	pmd = mm_find_pmd(mm, addr);
 	if (!pmd)
-		goto out;
-	/*
-	 * Some THP functions use the sequence pmdp_huge_clear_flush(), set_pmd_at()
-	 * without holding anon_vma lock for write.  So when looking for a
-	 * genuine pmde (in which to find pte), test present and !THP together.
-	 */
-	pmde = pmdp_get_lockless(pmd);
-	if (!pmd_present(pmde) || pmd_trans_huge(pmde))
-		goto out;
+		return -EFAULT;
 
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, addr,
-				addr + PAGE_SIZE);
+				addr + HPAGE_PMD_SIZE);
 	mmu_notifier_invalidate_range_start(&range);
 
-	ptep = pte_offset_map_lock(mm, pmd, addr, &ptl);
-	if (!ptep)
-		goto out_mn;
-	if (!pte_same(ptep_get(ptep), orig_pte)) {
-		pte_unmap_unlock(ptep, ptl);
-		goto out_mn;
+	ptl = pmd_lock(mm, pmd);
+	entry = pmdp_get(pmd);
+	if (!pmd_present(entry) || !pmd_trans_huge(entry) ||
+	    pmd_page(entry) != &folio->page)
+		goto out_unlock;
+
+	anon_exclusive = PageAnonExclusive(&folio->page);
+	if (pmd_write(entry) || pmd_dirty(entry) || anon_exclusive ||
+	    mm_tlb_flush_pending(mm)) {
+		swapped = folio_test_swapcache(folio);
+		flush_cache_range(vma, addr, addr + HPAGE_PMD_SIZE);
+		entry = pmdp_huge_clear_flush(vma, addr, pmd);
+		/* Bail if O_DIRECT or similar holds an extra pin. */
+		if (folio_mapcount(folio) + 1 +
+		    swapped * folio_nr_pages(folio) != folio_ref_count(folio)) {
+			set_pmd_at(mm, addr, pmd, entry);
+			goto out_unlock;
+		}
+		if (anon_exclusive &&
+		    folio_try_share_anon_rmap_pmd(folio, &folio->page)) {
+			set_pmd_at(mm, addr, pmd, entry);
+			goto out_unlock;
+		}
+		if (pmd_dirty(entry))
+			folio_mark_dirty(folio);
+		entry = pmd_wrprotect(pmd_mkclean(entry));
+		set_pmd_at(mm, addr, pmd, entry);
 	}
-	VM_BUG_ON_PAGE(PageAnonExclusive(page), page);
-	VM_BUG_ON_FOLIO(folio_test_anon(kfolio) && PageAnonExclusive(kpage),
-			kfolio);
-
-	/*
-	 * No need to check ksm_use_zero_pages here: we can only have a
-	 * zero_page here if ksm_use_zero_pages was enabled already.
-	 */
-	if (!is_zero_pfn(page_to_pfn(kpage))) {
-		folio_get(kfolio);
-		folio_add_anon_rmap_pte(kfolio, kpage, vma, addr, RMAP_NONE);
-		newpte = mk_pte(kpage, vma->vm_page_prot);
-	} else {
-		/*
-		 * Use pte_mkdirty to mark the zero page mapped by KSM, and then
-		 * we can easily track all KSM-placed zero pages by checking if
-		 * the dirty bit in zero page's PTE is set.
-		 */
-		newpte = pte_mkdirty(pte_mkspecial(pfn_pte(page_to_pfn(kpage), vma->vm_page_prot)));
-		ksm_zero_pages++;
-		mm->ksm_zero_pages++;
-		/*
-		 * We're replacing an anonymous page with a zero page, which is
-		 * not anonymous. We need to do proper accounting otherwise we
-		 * will get wrong values in /proc, and a BUG message in dmesg
-		 * when tearing down the mm.
-		 */
-		dec_mm_counter(mm, MM_ANONPAGES);
-	}
-
-	flush_cache_page(vma, addr, pte_pfn(ptep_get(ptep)));
-	/*
-	 * No need to notify as we are replacing a read only page with another
-	 * read only page with the same content.
-	 *
-	 * See Documentation/mm/mmu_notifier.rst
-	 */
-	ptep_clear_flush(vma, addr, ptep);
-	set_pte_at_notify(mm, addr, ptep, newpte);
-
-	folio = page_folio(page);
-	folio_remove_rmap_pte(folio, page, vma);
-	if (!folio_mapped(folio))
-		folio_free_swap(folio);
-	folio_put(folio);
-
-	pte_unmap_unlock(ptep, ptl);
+	*orig_pmd = entry;
 	err = 0;
-out_mn:
+out_unlock:
+	spin_unlock(ptl);
 	mmu_notifier_invalidate_range_end(&range);
-out:
 	return err;
 }
 
 /*
- * try_to_merge_one_page - take two pages and merge them into one
- * @vma: the vma that holds the pte pointing to page
- * @page: the PageAnon page that we want to replace with kpage
- * @kpage: the PageKsm page that we want to map instead of page,
+ * PROTOTYPE: PMD analog of replace_page().  Point the 2MB THP mapped at @page
+ * (write-protected, snapshot @orig_pmd) at the shared KSM THP @kfolio.  The
+ * deposited page table is reused (anon THP replace); see remove_migration_pmd().
+ */
+static int replace_pmd(struct vm_area_struct *vma, struct page *page,
+		       struct folio *kfolio, pmd_t orig_pmd)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	struct folio *folio = page_folio(page);
+	unsigned long addr = page_address_in_vma(page, vma);
+	struct mmu_notifier_range range;
+	spinlock_t *ptl;
+	pmd_t *pmd, newpmd;
+	int err = -EFAULT;
+
+	if (addr == -EFAULT)
+		return -EFAULT;
+	addr &= HPAGE_PMD_MASK;
+
+	pmd = mm_find_pmd(mm, addr);
+	if (!pmd)
+		return -EFAULT;
+
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, addr,
+				addr + HPAGE_PMD_SIZE);
+	mmu_notifier_invalidate_range_start(&range);
+
+	ptl = pmd_lock(mm, pmd);
+	if (!pmd_same(pmdp_get(pmd), orig_pmd)) {
+		spin_unlock(ptl);
+		goto out_mn;
+	}
+	VM_BUG_ON_PAGE(PageAnonExclusive(page), page);
+	VM_BUG_ON_FOLIO(folio_test_anon(kfolio) && PageAnonExclusive(&kfolio->page),
+			kfolio);
+
+	/* Map the shared KSM THP read-only; writes COW via do_huge_pmd_wp_copy(). */
+	folio_get(kfolio);
+	folio_add_anon_rmap_pmd(kfolio, &kfolio->page, vma, addr, RMAP_NONE);
+	newpmd = pmd_wrprotect(mk_huge_pmd(&kfolio->page, vma->vm_page_prot));
+
+	flush_cache_range(vma, addr, addr + HPAGE_PMD_SIZE);
+	pmdp_huge_clear_flush(vma, addr, pmd);
+	set_pmd_at(mm, addr, pmd, newpmd);
+	update_mmu_cache_pmd(vma, addr, pmd);
+
+	folio_remove_rmap_pmd(folio, page, vma);
+	if (!folio_mapped(folio))
+		folio_free_swap(folio);
+	folio_put(folio);		/* drop the old mapping's reference */
+
+	spin_unlock(ptl);
+	err = 0;
+out_mn:
+	mmu_notifier_invalidate_range_end(&range);
+	return err;
+}
+
+/*
+ * try_to_merge_one_page - take two 2MB THPs and merge them into one
+ * @vma: the vma that holds the pmd pointing to page
+ * @page: the PageAnon THP head we want to replace with kpage
+ * @kpage: the PageKsm THP we want to map instead of page,
  *         or NULL the first time when we want to use page as kpage.
  *
  * This function returns 0 if the pages were merged, -EFAULT otherwise.
@@ -1475,7 +1439,7 @@ out:
 static int try_to_merge_one_page(struct vm_area_struct *vma,
 				 struct page *page, struct page *kpage)
 {
-	pte_t orig_pte = __pte(0);
+	pmd_t orig_pmd;
 	int err = -EFAULT;
 
 	if (page == kpage)			/* ksm page forked */
@@ -1484,45 +1448,30 @@ static int try_to_merge_one_page(struct vm_area_struct *vma,
 	if (!PageAnon(page))
 		goto out;
 
-	/*
-	 * We need the page lock to read a stable PageSwapCache in
-	 * write_protect_page().  We use trylock_page() instead of
-	 * lock_page() because we don't want to wait here - we
-	 * prefer to continue scanning and merging different pages,
-	 * then come back to this page when it is unlocked.
-	 */
 	if (!trylock_page(page))
 		goto out;
 
-	if (PageTransCompound(page)) {
-		if (split_huge_page(page))
-			goto out_unlock;
-	}
+	/* PROTOTYPE: 2MB-only KSM never splits; require a PMD-mapped THP. */
+	if (!folio_test_pmd_mappable(page_folio(page)))
+		goto out_unlock;
 
-	/*
-	 * If this anonymous page is mapped only here, its pte may need
-	 * to be write-protected.  If it's mapped elsewhere, all of its
-	 * ptes are necessarily already write-protected.  But in either
-	 * case, we need to lock and check page_count is not raised.
-	 */
-	if (write_protect_page(vma, page, &orig_pte) == 0) {
+	if (write_protect_pmd(vma, page_folio(page), &orig_pmd) == 0) {
 		if (!kpage) {
-			/*
-			 * While we hold page lock, upgrade page from
-			 * PageAnon+anon_vma to PageKsm+NULL stable_node:
-			 * stable_tree_insert() will update stable_node.
-			 */
+			/* Upgrade page to PageKsm; stable_tree_insert() fills in node. */
 			set_page_stable_node(page, NULL);
 			mark_page_accessed(page);
-			/*
-			 * Page reclaim just frees a clean page with no dirty
-			 * ptes: make sure that the ksm page would be swapped.
-			 */
 			if (!PageDirty(page))
 				SetPageDirty(page);
 			err = 0;
-		} else if (pages_identical(page, kpage))
-			err = replace_page(vma, page, kpage, orig_pte);
+		} else if (folio_test_pmd_mappable(page_folio(kpage)) &&
+			   !memcmp_thps(page, kpage)) {
+			/*
+			 * kpage must itself be a 2MB THP: memcmp_thps()/replace_pmd()
+			 * walk HPAGE_PMD_NR pages.  This rejects the 4KB ZERO_PAGE
+			 * from the use_zero_pages path (no zero-page merge for THP).
+			 */
+			err = replace_pmd(vma, page, page_folio(kpage), orig_pmd);
+		}
 	}
 
 out_unlock:
@@ -1894,7 +1843,7 @@ again:
 			goto again;
 		}
 
-		ret = memcmp_pages(page, tree_page);
+		ret = memcmp_thps(page, tree_page);
 		put_page(tree_page);
 
 		parent = *new;
@@ -2127,7 +2076,7 @@ again:
 			goto again;
 		}
 
-		ret = memcmp_pages(kpage, tree_page);
+		ret = memcmp_thps(kpage, tree_page);
 		put_page(tree_page);
 
 		parent = *new;
@@ -2216,7 +2165,7 @@ struct ksm_rmap_item *unstable_tree_search_insert(struct ksm_rmap_item *rmap_ite
 			return NULL;
 		}
 
-		ret = memcmp_pages(page, tree_page);
+		ret = memcmp_thps(page, tree_page);
 
 		parent = *new;
 		if (ret < 0) {
@@ -2402,22 +2351,8 @@ static void cmp_and_merge_page(struct page *page, struct ksm_rmap_item *rmap_ite
 	tree_rmap_item =
 		unstable_tree_search_insert(rmap_item, page, &tree_page);
 	if (tree_rmap_item) {
-		bool split;
-
 		kpage = try_to_merge_two_pages(rmap_item, page,
 						tree_rmap_item, tree_page);
-		/*
-		 * If both pages we tried to merge belong to the same compound
-		 * page, then we actually ended up increasing the reference
-		 * count of the same compound page twice, and split_huge_page
-		 * failed.
-		 * Here we set a flag if that happened, and we use it later to
-		 * try split_huge_page again. Since we call put_page right
-		 * afterwards, the reference count will be correct and
-		 * split_huge_page should succeed.
-		 */
-		split = PageTransCompound(page)
-			&& compound_head(page) == compound_head(tree_page);
 		put_page(tree_page);
 		if (kpage) {
 			/*
@@ -2444,20 +2379,6 @@ static void cmp_and_merge_page(struct page *page, struct ksm_rmap_item *rmap_ite
 				break_cow(tree_rmap_item);
 				break_cow(rmap_item);
 			}
-		} else if (split) {
-			/*
-			 * We are here if we tried to merge two pages and
-			 * failed because they both belonged to the same
-			 * compound page. We will split the page now, but no
-			 * merging will take place.
-			 * We do not want to add the cost of a full lock; if
-			 * the page is locked, it is better to skip it and
-			 * perhaps try again later.
-			 */
-			if (!trylock_page(page))
-				return;
-			split_huge_page(page);
-			unlock_page(page);
 		}
 	}
 }
@@ -2644,39 +2565,45 @@ next_mm:
 			ksm_scan.address = vma->vm_start;
 		if (!vma->anon_vma)
 			ksm_scan.address = vma->vm_end;
+		/* PROTOTYPE: 2MB-only KSM scans PMD-aligned addresses. */
+		ksm_scan.address = ALIGN(ksm_scan.address, HPAGE_PMD_SIZE);
 
 		while (ksm_scan.address < vma->vm_end) {
 			if (ksm_test_exit(mm))
 				break;
 			*page = follow_page(vma, ksm_scan.address, FOLL_GET);
-			if (IS_ERR_OR_NULL(*page)) {
-				ksm_scan.address += PAGE_SIZE;
+			/*
+			 * Only PMD-order anon THPs are mergeable here.  Anything
+			 * else (errors, base pages, mTHP) is skipped a whole
+			 * 2MB at a time -- KSM never splits a THP.
+			 */
+			if (IS_ERR_OR_NULL(*page) || is_zone_device_page(*page) ||
+			    !PageAnon(*page) ||
+			    !folio_test_pmd_mappable(page_folio(*page))) {
+				if (!IS_ERR_OR_NULL(*page))
+					put_page(*page);
+				ksm_scan.address += HPAGE_PMD_SIZE;
 				cond_resched();
 				continue;
 			}
-			if (is_zone_device_page(*page))
-				goto next_page;
-			if (PageAnon(*page)) {
-				flush_anon_page(vma, *page, ksm_scan.address);
-				flush_dcache_page(*page);
-				rmap_item = get_next_rmap_item(mm_slot,
-					ksm_scan.rmap_list, ksm_scan.address);
-				if (rmap_item) {
-					ksm_scan.rmap_list =
-							&rmap_item->rmap_list;
+			flush_anon_page(vma, *page, ksm_scan.address);
+			flush_dcache_page(*page);
+			rmap_item = get_next_rmap_item(mm_slot,
+				ksm_scan.rmap_list, ksm_scan.address);
+			if (rmap_item) {
+				ksm_scan.rmap_list = &rmap_item->rmap_list;
 
-					if (should_skip_rmap_item(*page, rmap_item))
-						goto next_page;
+				if (should_skip_rmap_item(*page, rmap_item))
+					goto next_page;
 
-					ksm_scan.address += PAGE_SIZE;
-				} else
-					put_page(*page);
-				mmap_read_unlock(mm);
-				return rmap_item;
-			}
+				ksm_scan.address += HPAGE_PMD_SIZE;
+			} else
+				put_page(*page);
+			mmap_read_unlock(mm);
+			return rmap_item;
 next_page:
 			put_page(*page);
-			ksm_scan.address += PAGE_SIZE;
+			ksm_scan.address += HPAGE_PMD_SIZE;
 			cond_resched();
 		}
 	}

@@ -1509,6 +1509,179 @@ unlock:
 	spin_unlock(vmf->ptl);
 }
 
+/*
+ * Write fault on a huge zero PMD: replace it with a fresh, zeroed private
+ * anon THP instead of splitting to PTEs.  Models 7.1's do_huge_zero_wp_pmd().
+ * The huge zero PMD already has a deposited page table, so it is reused (no
+ * nr_ptes change); MM_ANONPAGES grows by HPAGE_PMD_NR (zero page -> real anon).
+ */
+static vm_fault_t do_huge_pmd_zero_wp(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	unsigned long haddr = vmf->address & HPAGE_PMD_MASK;
+	pmd_t orig_pmd = vmf->orig_pmd;
+	struct mmu_notifier_range range;
+	struct folio *folio;
+	gfp_t gfp;
+	pmd_t entry;
+	vm_fault_t ret;
+
+	gfp = vma_thp_gfp_mask(vma);
+	folio = vma_alloc_folio(gfp, HPAGE_PMD_ORDER, vma, haddr, true);
+	if (unlikely(!folio)) {
+		count_vm_event(THP_FAULT_FALLBACK);
+		return VM_FAULT_FALLBACK;
+	}
+	if (unlikely(mem_cgroup_charge(folio, vma->vm_mm, gfp))) {
+		folio_put(folio);
+		count_vm_event(THP_FAULT_FALLBACK);
+		count_vm_event(THP_FAULT_FALLBACK_CHARGE);
+		return VM_FAULT_FALLBACK;
+	}
+	folio_throttle_swaprate(folio, gfp);
+
+	clear_huge_page(&folio->page, vmf->address, HPAGE_PMD_NR);
+	__folio_mark_uptodate(folio);
+
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma->vm_mm,
+				haddr, haddr + HPAGE_PMD_SIZE);
+	mmu_notifier_invalidate_range_start(&range);
+
+	vmf->ptl = pmd_lock(vma->vm_mm, vmf->pmd);
+	if (unlikely(!pmd_same(*vmf->pmd, orig_pmd))) {
+		ret = 0;
+		goto release;
+	}
+	ret = check_stable_address_space(vma->vm_mm);
+	if (ret)
+		goto release;
+
+	/* Replace the huge zero PMD with a private writable THP. */
+	pmdp_huge_clear_flush(vma, haddr, vmf->pmd);
+	entry = mk_huge_pmd(&folio->page, vma->vm_page_prot);
+	entry = maybe_pmd_mkwrite(pmd_mkdirty(entry), vma);
+	folio_add_new_anon_rmap(folio, vma, haddr);
+	folio_add_lru_vma(folio, vma);
+	set_pmd_at(vma->vm_mm, haddr, vmf->pmd, entry);
+	update_mmu_cache_pmd(vma, vmf->address, vmf->pmd);
+	add_mm_counter(vma->vm_mm, MM_ANONPAGES, HPAGE_PMD_NR);
+	spin_unlock(vmf->ptl);
+
+	count_vm_event(THP_FAULT_ALLOC);
+	count_memcg_event_mm(vma->vm_mm, THP_FAULT_ALLOC);
+
+	mmu_notifier_invalidate_range_end(&range);
+	return 0;
+release:
+	spin_unlock(vmf->ptl);
+	folio_put(folio);
+	mmu_notifier_invalidate_range_end(&range);
+	return ret;
+}
+
+/*
+ * Break COW of a shared anonymous THP (e.g. a KSM page) at PMD granularity:
+ * copy the 2MB into a fresh private anon THP and install a writable PMD
+ * instead of splitting to PTEs.  The old anon PMD's deposited page table is
+ * reused, so MM_ANONPAGES and nr_ptes are unchanged.  Returns
+ * VM_FAULT_FALLBACK to let the caller split.
+ */
+static vm_fault_t do_huge_pmd_wp_copy(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	unsigned long haddr = vmf->address & HPAGE_PMD_MASK;
+	pmd_t orig_pmd = vmf->orig_pmd;
+	struct mmu_notifier_range range;
+	struct folio *src_folio, *new_folio;
+	struct page *src_page;
+	gfp_t gfp;
+	pmd_t entry;
+	vm_fault_t ret;
+
+	delayacct_wpcopy_start();
+
+	gfp = vma_thp_gfp_mask(vma);
+	new_folio = vma_alloc_folio(gfp, HPAGE_PMD_ORDER, vma, haddr, true);
+	if (unlikely(!new_folio)) {
+		count_vm_event(THP_FAULT_FALLBACK);
+		ret = VM_FAULT_FALLBACK;
+		goto out;
+	}
+	if (unlikely(mem_cgroup_charge(new_folio, vma->vm_mm, gfp))) {
+		folio_put(new_folio);
+		count_vm_event(THP_FAULT_FALLBACK);
+		count_vm_event(THP_FAULT_FALLBACK_CHARGE);
+		ret = VM_FAULT_FALLBACK;
+		goto out;
+	}
+	folio_throttle_swaprate(new_folio, gfp);
+
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma->vm_mm,
+				haddr, haddr + HPAGE_PMD_SIZE);
+	mmu_notifier_invalidate_range_start(&range);
+
+	/*
+	 * Pin the source under the PMD lock, then drop it: the 2MB copy may
+	 * reschedule and must not run under the spinlock.  The source is
+	 * write-protected in every mapping, so its contents stay stable.
+	 */
+	vmf->ptl = pmd_lock(vma->vm_mm, vmf->pmd);
+	if (unlikely(!pmd_same(*vmf->pmd, orig_pmd))) {
+		spin_unlock(vmf->ptl);
+		ret = 0;
+		goto out_put_new;
+	}
+	src_page = pmd_page(orig_pmd);
+	src_folio = page_folio(src_page);
+	folio_get(src_folio);
+	spin_unlock(vmf->ptl);
+
+	if (copy_user_large_folio(new_folio, src_folio, vmf->address, vma)) {
+		folio_put(src_folio);
+		ret = VM_FAULT_HWPOISON;
+		goto out_put_new;
+	}
+	__folio_mark_uptodate(new_folio);
+
+	/* Recheck the PMD now that the lock was dropped for the copy. */
+	vmf->ptl = pmd_lock(vma->vm_mm, vmf->pmd);
+	if (unlikely(!pmd_same(*vmf->pmd, orig_pmd) ||
+		     check_stable_address_space(vma->vm_mm))) {
+		spin_unlock(vmf->ptl);
+		folio_put(src_folio);
+		ret = 0;
+		goto out_put_new;
+	}
+
+	/* Replace the shared PMD with the private copy; reuse the pgtable. */
+	flush_cache_range(vma, haddr, haddr + HPAGE_PMD_SIZE);
+	pmdp_huge_clear_flush(vma, haddr, vmf->pmd);
+	folio_remove_rmap_pmd(src_folio, src_page, vma);
+	folio_put(src_folio);	/* mapping reference */
+	folio_put(src_folio);	/* phase-1 pin */
+
+	entry = mk_huge_pmd(&new_folio->page, vma->vm_page_prot);
+	entry = maybe_pmd_mkwrite(pmd_mkdirty(entry), vma);
+	folio_add_new_anon_rmap(new_folio, vma, haddr);
+	folio_add_lru_vma(new_folio, vma);
+	set_pmd_at(vma->vm_mm, haddr, vmf->pmd, entry);
+	update_mmu_cache_pmd(vma, vmf->address, vmf->pmd);
+	spin_unlock(vmf->ptl);
+
+	count_vm_event(THP_FAULT_ALLOC);
+	count_memcg_event_mm(vma->vm_mm, THP_FAULT_ALLOC);
+
+	mmu_notifier_invalidate_range_end(&range);
+	delayacct_wpcopy_end();
+	return 0;
+out_put_new:
+	mmu_notifier_invalidate_range_end(&range);
+	folio_put(new_folio);
+out:
+	delayacct_wpcopy_end();
+	return ret;
+}
+
 vm_fault_t do_huge_pmd_wp_page(struct vm_fault *vmf)
 {
 	const bool unshare = vmf->flags & FAULT_FLAG_UNSHARE;
@@ -1517,12 +1690,20 @@ vm_fault_t do_huge_pmd_wp_page(struct vm_fault *vmf)
 	struct page *page;
 	unsigned long haddr = vmf->address & HPAGE_PMD_MASK;
 	pmd_t orig_pmd = vmf->orig_pmd;
+	vm_fault_t ret;
 
 	vmf->ptl = pmd_lockptr(vma->vm_mm, vmf->pmd);
 	VM_BUG_ON_VMA(!vma->anon_vma, vma);
 
-	if (is_huge_zero_pmd(orig_pmd))
+	if (is_huge_zero_pmd(orig_pmd)) {
+		/* Write fault: install a private zeroed THP instead of splitting. */
+		if (!unshare) {
+			ret = do_huge_pmd_zero_wp(vmf);
+			if (!(ret & VM_FAULT_FALLBACK))
+				return ret;
+		}
 		goto fallback;
+	}
 
 	spin_lock(vmf->ptl);
 
@@ -1565,8 +1746,21 @@ vm_fault_t do_huge_pmd_wp_page(struct vm_fault *vmf)
 	 * the LRU cache immediately after adding a THP.
 	 */
 	if (folio_ref_count(folio) >
-			1 + folio_test_swapcache(folio) * folio_nr_pages(folio))
-		goto unlock_fallback;
+			1 + folio_test_swapcache(folio) * folio_nr_pages(folio)) {
+		/*
+		 * Shared anon THP (e.g. KSM or fork): for a write fault, copy
+		 * into a private THP to keep 2MB granularity instead of
+		 * splitting.  Unshare is left to the split path.
+		 */
+		if (unshare)
+			goto unlock_fallback;
+		folio_unlock(folio);
+		spin_unlock(vmf->ptl);
+		ret = do_huge_pmd_wp_copy(vmf);
+		if (!(ret & VM_FAULT_FALLBACK))
+			return ret;
+		goto fallback;
+	}
 	if (folio_test_swapcache(folio))
 		folio_free_swap(folio);
 	if (folio_ref_count(folio) == 1) {
